@@ -1,0 +1,204 @@
+case 1--------------------------------------------------------------
+@app.route('/api/products', methods=['POST'])
+def create_product():
+    data = request.json
+    
+    # Create new product
+    product = Product(
+        name=data['name'],
+        sku=data['sku'],
+        price=data['price'],
+        warehouse_id=data['warehouse_id']
+    )
+    
+    db.session.add(product)
+    db.session.commit()
+    
+    # Update inventory count
+    inventory = Inventory(
+        product_id=product.id,
+        warehouse_id=data['warehouse_id'],
+        quantity=data['initial_quantity']
+    )
+    
+    db.session.add(inventory)
+    db.session.commit()
+    
+    return {"message": "Product created", "product_id": product.id}
+
+1.two separate db.session.commit() make code unreliable as it works in 2 flow where it has possiblity if even product is removed than that cannot be deleted from inventry
+2.code doesnt checking the all requirement variables
+3.successful creation should return a 201 Created status code, not the default 200 OK. This is important for clients to correctly handle the response according to REST API standards.
+3.end point is completely open
+4.it is using flask than flask is not imported
+
+case 2------------------------------------------------------------------------------------------------------------------------
+
+CREATE TABLE companies (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    name VARCHAR(255) NOT NULL
+);
+CREATE TABLE warehouses (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    company_id INT NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    location TEXT,
+    FOREIGN KEY (company_id) REFERENCES companies(id) 
+);
+CREATE TABLE suppliers (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    name VARCHAR(255) NOT NULL,
+    contact_email VARCHAR(255)
+);
+CREATE TABLE products (
+    id INT PRIMARY KEY AUTO_INCREMENT,
+    company_id INT NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    sku VARCHAR(100) NOT NULL,
+    price DECIMAL(10, 2),
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (company_id) REFERENCES companies(id),
+    UNIQUE (sku)
+);
+CREATE TABLE product_suppliers (
+    product_id INT NOT NULL,
+    supplier_id INT NOT NULL,
+    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+    FOREIGN KEY (supplier_id) REFERENCES suppliers(id) ON DELETE CASCADE,
+    PRIMARY KEY (product_id, supplier_id)
+);
+CREATE TABLE inventory (
+    product_id INT NOT NULL,
+    warehouse_id INT NOT NULL,
+    quantity INT NOT NULL DEFAULT 0,
+    CHECK (quantity >= 0), -- Ensures stock cannot be negative
+    FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+    FOREIGN KEY (warehouse_id) REFERENCES warehouses(id) ON DELETE CASCADE,
+    PRIMARY KEY (product_id, warehouse_id)
+);
+
+CREATE TABLE inventory_logs (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    product_id INT NOT NULL,
+    warehouse_id INT NOT NULL,
+    quantity_change INT NOT NULL, -- e.g., -5 for a sale, +50 for a restock
+    reason VARCHAR(50) NOT NULL, -- e.g., 'sale', 'restock', 'return', 'initial'
+    timestamp TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (product_id, warehouse_id) REFERENCES inventory(product_id, warehouse_id)
+);
+CREATE TABLE product_bundles (
+    bundle_product_id INT NOT NULL, -- The product that is the "bundle"
+    contained_product_id INT NOT NULL, -- The product inside the bundle
+    quantity_in_bundle INT NOT NULL, -- How many items are in the bundle
+    FOREIGN KEY (bundle_product_id) REFERENCES products(id) ON DELETE CASCADE,
+    FOREIGN KEY (contained_product_id) REFERENCES products(id) ON DELETE CASCADE,
+    PRIMARY KEY (bundle_product_id, contained_product_id)
+);
+CREATE INDEX idx_inventory_logs_timestamp ON inventory_logs(timestamp);
+
+1.who is going to use the system and what would be role?
+How should we handle products with variants like size or color? 
+
+case 3:
+const express = require('express');
+const { Op, Sequelize } = require('sequelize');
+const { Company, Product, Warehouse, Inventory, InventoryLog, Supplier } = require('./models');
+
+const app = express();
+
+app.get('/api/companies/:companyId/alerts/low-stock', async (req, res) => {
+    try {
+        const { companyId: requestedCompanyId } = req.params;
+
+        const foundCompany = await Company.findByPk(requestedCompanyId);
+        if (!foundCompany) {
+            return res.status(404).json({ error: "Company not found" });
+        }
+
+        const productsBelowThreshold = await Product.findAll({
+            where: {
+                companyId: requestedCompanyId,
+                '$inventory.quantity$': { 
+                    [Op.lte]: Sequelize.col('low_stock_threshold') 
+                }
+            },
+            include: [
+                {
+                    model: Inventory,
+                    as: 'inventory',
+                    attributes: ['quantity'],
+                    include: [{
+                        model: Warehouse,
+                        as: 'warehouse',
+                        attributes: ['id', 'name'],
+                    }]
+                },
+                {
+                    model: Supplier,
+                    as: 'suppliers',
+                    through: { attributes: [] }
+                }
+            ]
+        });
+        
+        const actionableAlerts = [];
+        const salesActivityCutoffDate = new Date();
+        salesActivityCutoffDate.setDate(salesActivityCutoffDate.getDate() - 30);
+
+        for (const candidateProduct of productsBelowThreshold) {
+            const salesAggregationResult = await InventoryLog.findOne({
+                where: {
+                    productId: candidateProduct.id,
+                    reason: 'sale',
+                    timestamp: {
+                        [Op.gte]: salesActivityCutoffDate
+                    }
+                },
+                attributes: [
+                    [Sequelize.fn('SUM', Sequelize.fn('ABS', Sequelize.col('quantity_change'))), 'totalSold']
+                ],
+                raw: true
+            });
+
+            const quantitySoldInPeriod = Number(salesAggregationResult.totalSold) || 0;
+
+            if (quantitySoldInPeriod <= 0) {
+                continue;
+            }
+
+            const averageDailySalesRate = quantitySoldInPeriod / 30.0;
+            const currentInventoryLevel = candidateProduct.inventory.quantity;
+            const estimatedDaysToStockout = averageDailySalesRate > 0 ? Math.floor(currentInventoryLevel / averageDailySalesRate) : null;
+            
+            const mainSupplier = candidateProduct.suppliers && candidateProduct.suppliers.length > 0 ? candidateProduct.suppliers[0] : null;
+            const supplierDetailsForResponse = mainSupplier ? {
+                id: mainSupplier.id,
+                name: mainSupplier.name,
+                contact_email: mainSupplier.contact_email
+            } : null;
+
+            actionableAlerts.push({
+                product_id: candidateProduct.id,
+                product_name: candidateProduct.name,
+                sku: candidateProduct.sku,
+                warehouse_id: candidateProduct.inventory.warehouse.id,
+                warehouse_name: candidateProduct.inventory.warehouse.name,
+                current_stock: currentInventoryLevel,
+                threshold: candidateProduct.low_stock_threshold,
+                days_until_stockout: estimatedDaysToStockout,
+                supplier: supplierDetailsForResponse
+            });
+        }
+
+        return res.status(200).json({
+            alerts: actionableAlerts,
+            total_alerts: actionableAlerts.length
+        });
+
+    } catch (error) {
+        console.error('Error fetching low-stock alerts:', error);
+        return res.status(500).json({ error: "An unexpected error occurred." });
+    }
+});
+
+
